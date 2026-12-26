@@ -22,8 +22,11 @@ try {
 }
 
 const STORE = 'ebimwin_biringkanaya_v1';
+const ADMIN_PASSCODE = 'kua-biringkanaya';
+const ADMIN_SESSION_KEY = 'ebimwin_biringkanaya_admin_unlocked';
 const $ = s => document.querySelector(s), $$ = s => [...document.querySelectorAll(s)];
 let db = load(), currentUser = null, route = 'home', activeModule = 1, lessonIndex = 0, testState = null, toastTimer;
+let adminUsers = [], adminSyncInfo = { mode: 'local', loading: false, syncedAt: null, error: null };
 
 function load() {
   try { return JSON.parse(localStorage.getItem(STORE)) || { users: [], active: null }; }
@@ -69,7 +72,7 @@ function showPage(name) {
   if (name === 'dashboard') renderDashboard();
   if (name === 'profile') fillProfile();
   if (name === 'results') renderResults();
-  if (name === 'admin') renderAdmin();
+  if (name === 'admin') isAdminUnlocked() ? loadAdminData() : renderAdmin();
   if (name === 'module') renderModule();
   if (name === 'test') renderTest();
 }
@@ -86,10 +89,76 @@ function setAuthTab(tab) {
 }
 
 function normalizePhone(v) {
-  let p = String(v || '').replace(/\\D/g, '');
+  let p = String(v || '').replace(/\D/g, '');
   if (p.startsWith('0')) p = '62' + p.slice(1);
   else if (!p.startsWith('62') && p.length > 0) p = '62' + p;
   return p;
+}
+
+function normalizeProgressObject(raw) {
+  const out = {};
+  [1, 2, 3, 4, 5].forEach(k => {
+    out[k] = Array.isArray(raw?.[k]) ? raw[k] : [];
+  });
+  return out;
+}
+
+function buildCloudProgress(u) {
+  const p = normalizeProgressObject(u?.progress);
+  if (u?.reflections && typeof u.reflections === 'object' && Object.keys(u.reflections).length) {
+    p._reflections = u.reflections;
+  }
+  if (Array.isArray(u?.activities) && u.activities.length) {
+    p._activities = u.activities.slice(-60);
+  }
+  return p;
+}
+
+function normalizeCloudUser(row) {
+  const rawProg = row?.progress || {};
+  return {
+    id: row.id,
+    name: row.name || row.profile?.fullName || 'Peserta',
+    phone: row.phone || '',
+    email: row.email || '',
+    gender: row.gender || row.profile?.gender || 'Perempuan',
+    passwordDemo: row.password_hash || '',
+    createdAt: row.created_at || new Date().toISOString(),
+    updatedAt: row.updated_at || row.created_at || new Date().toISOString(),
+    profile: (row.profile && Object.keys(row.profile).length) ? row.profile : null,
+    progress: normalizeProgressObject(rawProg),
+    pre: row.pre || null,
+    post: row.post || null,
+    reflections: (rawProg._reflections && typeof rawProg._reflections === 'object') ? rawProg._reflections : {},
+    activities: Array.isArray(rawProg._activities) ? rawProg._activities : [],
+    source: 'cloud'
+  };
+}
+
+function recordUserActivity(u, label) {
+  if (!u || !label) return;
+  if (!Array.isArray(u.activities)) u.activities = [];
+  u.activities.push({ type: label, at: new Date().toISOString() });
+  if (u.activities.length > 60) u.activities = u.activities.slice(-60);
+}
+
+async function syncUserToCloud(u, activityLabel = '', extraFields = {}) {
+  if (!u) return;
+  if (activityLabel) recordUserActivity(u, activityLabel);
+  u.updatedAt = new Date().toISOString();
+  save();
+
+  if (sb && u.phone) {
+    try {
+      await sb.from('app_users').update({
+        progress: buildCloudProgress(u),
+        updated_at: u.updatedAt,
+        ...extraFields
+      }).eq('phone', u.phone);
+    } catch (e) {
+      console.warn('Cloud sync warning:', e);
+    }
+  }
 }
 
 // --------------------------------------------------------------------------
@@ -154,6 +223,7 @@ async function register(form) {
       console.warn('Supabase Auth note:', e);
     }
 
+    const nowIso = new Date().toISOString();
     try {
       const { error: appUserErr } = await sb.from('app_users').upsert({
         id: userId,
@@ -163,10 +233,10 @@ async function register(form) {
         gender: d.gender,
         password_hash: hashDemo(pass),
         profile: {},
-        progress: { 1: [], 2: [], 3: [], 4: [], 5: [] },
+        progress: { 1: [], 2: [], 3: [], 4: [], 5: [], _reflections: {}, _activities: [{ type: 'Akun terdaftar', at: nowIso }] },
         pre: null,
         post: null,
-        updated_at: new Date().toISOString()
+        updated_at: nowIso
       });
       if (!appUserErr) {
         cloudSuccess = true;
@@ -187,6 +257,7 @@ async function register(form) {
     } catch (e) {}
   }
 
+  const regNow = new Date().toISOString();
   const u = {
     id: userId,
     name: (d.name || '').trim(),
@@ -194,13 +265,14 @@ async function register(form) {
     email: (d.email || '').trim(),
     gender: d.gender,
     passwordDemo: hashDemo(pass),
-    createdAt: new Date().toISOString(),
+    createdAt: regNow,
+    updatedAt: regNow,
     profile: null,
     pre: null,
     post: null,
     progress: { 1: [], 2: [], 3: [], 4: [], 5: [] },
     reflections: {},
-    activities: []
+    activities: [{ type: 'Akun terdaftar', at: regNow }]
   };
 
   const existingIdx = db.users.findIndex(x => x.phone === phone || x.id === u.id);
@@ -250,26 +322,7 @@ async function login(form) {
           return;
         }
 
-        const initialProgress = cloudUser.progress || {};
-        [1, 2, 3, 4, 5].forEach(k => {
-          if (!Array.isArray(initialProgress[k])) initialProgress[k] = [];
-        });
-
-        loggedInUser = {
-          id: cloudUser.id,
-          name: cloudUser.name || 'Peserta',
-          phone: cloudUser.phone,
-          email: cloudUser.email || '',
-          gender: cloudUser.gender || 'Perempuan',
-          passwordDemo: expectedHash,
-          createdAt: cloudUser.created_at || new Date().toISOString(),
-          profile: cloudUser.profile || null,
-          progress: initialProgress,
-          pre: cloudUser.pre || null,
-          post: cloudUser.post || null,
-          reflections: {},
-          activities: []
-        };
+        loggedInUser = normalizeCloudUser(cloudUser);
 
         const exIdx = db.users.findIndex(x => x.phone === phone || x.id === cloudUser.id);
         if (exIdx >= 0) db.users[exIdx] = loggedInUser;
@@ -380,21 +433,11 @@ async function saveProfile(form) {
   u.profile = p;
   u.name = p.fullName;
   u.gender = p.gender;
-  u.activities.push({ type: 'Biodata diperbarui', at: new Date().toISOString() });
-  save();
-
-  if (sb && u.phone) {
-    try {
-      await sb.from('app_users').update({
-        name: p.fullName,
-        gender: p.gender,
-        profile: p,
-        updated_at: new Date().toISOString()
-      }).eq('phone', u.phone);
-    } catch (e) {
-      console.warn('Sync profile to app_users note:', e);
-    }
-  }
+  await syncUserToCloud(u, 'Biodata diperbarui', {
+    name: p.fullName,
+    gender: p.gender,
+    profile: p
+  });
 
   if (sb && u.id) {
     try {
@@ -1805,17 +1848,7 @@ async function syncReflection(key, val) {
   if (!u) return;
   if (!u.reflections) u.reflections = {};
   u.reflections[key] = val;
-  save();
-
-  if (sb && u.phone) {
-    try {
-      sb.from('app_users').update({
-        profile: u.profile,
-        progress: u.progress,
-        updated_at: new Date().toISOString()
-      }).eq('phone', u.phone).then();
-    } catch (e) {}
-  }
+  await syncUserToCloud(u);
 }
 
 // MODUL 1: SUNGAI KEHIDUPAN HANDLERS
@@ -1850,13 +1883,7 @@ async function saveRiverData() {
   u.reflections.sk_miliki = miliki;
   u.reflections.sk_lakukan = lakukan;
   u.reflections.sk_prinsip = prinsip;
-  u.activities.push({ type: 'Sungai Kehidupan disimpan', at: new Date().toISOString() });
-  save();
-  if (sb && u.phone) {
-    try {
-      sb.from('app_users').update({ updated_at: new Date().toISOString() }).eq('phone', u.phone).then();
-    } catch (e) {}
-  }
+  await syncUserToCloud(u, 'Sungai Kehidupan disimpan');
   notify('✓ Sungai Kehidupan berhasil disimpan!');
 }
 
@@ -1921,7 +1948,7 @@ async function saveRiverTogether() {
   u.reflections.skb_miliki = $('#skbMiliki')?.value;
   u.reflections.skb_lakukan = $('#skbLakukan')?.value;
   u.reflections.skb_prinsip = $('#skbPrinsip')?.value;
-  save();
+  await syncUserToCloud(u, 'Sungai Kehidupan Bersama disimpan');
   notify('✓ Sungai Kehidupan Bersama berhasil disimpan!');
 }
 
@@ -1932,8 +1959,7 @@ async function doPledge() {
   if (!u.reflections) u.reflections = {};
   u.reflections.has_pledged = true;
   u.reflections.pledge_at = new Date().toISOString();
-  u.activities.push({ type: 'Ikrar Perkawinan diikrarkan', at: new Date().toISOString() });
-  save();
+  await syncUserToCloud(u, 'Ikrar Perkawinan diikrarkan');
   notify('✓ Alhamdulillah! Ikrar Perkawinan Anda dan Pasangan telah resmi tercatat.');
   renderLessonActivity(1, 2);
 }
@@ -1946,7 +1972,7 @@ async function saveLoveLanguage() {
   u.reflections.love_primary = $('#lovePrimary')?.value;
   u.reflections.love_secondary = $('#loveSecondary')?.value;
   u.reflections.love_action = $('#loveAction')?.value;
-  save();
+  await syncUserToCloud(u, 'Bahan Bakar Cinta disimpan');
   notify('✓ Bahan Bakar Cinta berhasil disimpan!');
 }
 
@@ -1959,7 +1985,7 @@ async function saveRBH() {
   u.reflections.rbh_withdraw = $('#rbhWithdraw')?.value;
   u.reflections.rbh_calm = $('#rbhCalm')?.value;
   u.reflections.rbh_trigger = $('#rbhTrigger')?.value;
-  save();
+  await syncUserToCloud(u, 'Rekening Bank Hubungan disimpan');
   notify('✓ Rekening Bank Hubungan berhasil disimpan!');
 }
 
@@ -1971,7 +1997,7 @@ async function saveCaseStudy() {
   u.reflections.kasus_fakta = $('#kasusFakta')?.value;
   u.reflections.kasus_faktor = $('#kasusFaktor')?.value;
   u.reflections.kasus_solusi = $('#kasusSolusi')?.value;
-  save();
+  await syncUserToCloud(u, 'Analisis Kasus Konflik disimpan');
   notify('✓ Analisis Kasus Konflik berhasil disimpan!');
 }
 
@@ -1982,7 +2008,7 @@ async function savePersonalNeeds() {
   if (!u.reflections) u.reflections = {};
   u.reflections.keb_fisik = $('#kebFisik')?.value;
   u.reflections.keb_nonfisik = $('#kebNonFisik')?.value;
-  save();
+  await syncUserToCloud(u, 'Kebutuhan Pribadi disimpan');
   notify('✓ Daftar Kebutuhan Pribadi berhasil disimpan!');
 }
 
@@ -1997,7 +2023,7 @@ async function saveCommonPriorities() {
   u.reflections.prio4 = $('#prio4')?.value;
   u.reflections.prio5 = $('#prio5')?.value;
   u.reflections.keb_prio_reason = $('#kebPrioReason')?.value;
-  save();
+  await syncUserToCloud(u, '5 Prioritas Bersama disimpan');
   notify('✓ Kebutuhan Bersama & 5 Prioritas berhasil disimpan!');
 }
 
@@ -2044,7 +2070,7 @@ async function saveFinancialTimeline() {
   u.reflections.tl_inf3 = $('#tlInf3')?.value;
   u.reflections.tl_inv3 = $('#tlInv3')?.value;
 
-  save();
+  await syncUserToCloud(u, 'Rencana & Garis Waktu Keuangan disimpan');
   notify('✓ Rencana & Garis Waktu Keuangan Keluarga berhasil disimpan!');
 }
 
@@ -2078,7 +2104,7 @@ async function saveEthicsRepro() {
   u.reflections.et_asi_istri_pos = $('#etAsiIstriPos')?.value;
   u.reflections.et_asi_istri_neg = $('#etAsiIstriNeg')?.value;
 
-  save();
+  await syncUserToCloud(u, 'Etika Masa Reproduksi disimpan');
   notify('✓ Etika di Masa Reproduksi berhasil disimpan!');
 }
 
@@ -2091,7 +2117,7 @@ async function saveFamilyPlan() {
   u.reflections.plan_spacing = $('#planSpacing')?.value;
   u.reflections.plan_contra = $('#planContra')?.value;
   u.reflections.plan_if_no_child = $('#planIfNoChild')?.value;
-  save();
+  await syncUserToCloud(u, 'Rencana Keluarga disimpan');
   notify('✓ Rencana Keluarga Kami berhasil disimpan!');
 }
 
@@ -2103,7 +2129,7 @@ async function saveDreamProps() {
   u.reflections.dream_child_sentence = $('#dreamChildSentence')?.value;
   u.reflections.dream_child_props = $('#dreamChildProps')?.value;
   u.reflections.dream_parent_props = $('#dreamParentProps')?.value;
-  save();
+  await syncUserToCloud(u, 'Refleksi Anak & Orang Tua Impian disimpan');
   notify('✓ Refleksi Anak Impian & Orang Tua Impian berhasil disimpan!');
 }
 
@@ -2169,7 +2195,7 @@ async function checkParentingTasks() {
 
   if (u) {
     u.reflections.parenting_quiz_score = score;
-    save();
+    await syncUserToCloud(u, `Kuis Tugas Orang Tua (${score}%)`);
   }
 }
 
@@ -2185,7 +2211,7 @@ async function savePrinciplesAndTaboos() {
   u.reflections.pantang1 = $('#pantang1')?.value;
   u.reflections.pantang2 = $('#pantang2')?.value;
   u.reflections.pantang3 = $('#pantang3')?.value;
-  save();
+  await syncUserToCloud(u, 'Prinsip & Pantangan Pengasuhan disimpan');
   notify('✓ Prinsip & Pantangan Pengasuhan berhasil disimpan!');
 }
 
@@ -2197,7 +2223,7 @@ async function saveKamiKompak() {
   u.reflections.kompak_peran = $('#kompakPeran')?.value;
   u.reflections.kompak_beda = $('#kompakBeda')?.value;
   u.reflections.kompak_saved_at = new Date().toISOString();
-  save();
+  await syncUserToCloud(u, 'Piagam KAMI KOMPAK disimpan');
   notify('✓ Piagam kesepakatan "KAMI KOMPAK" resmi tersimpan!');
 }
 
@@ -2280,20 +2306,7 @@ async function completeLesson() {
   const arr = u.progress[activeModule];
   if (!arr.includes(lessonIndex)) arr.push(lessonIndex);
 
-  u.activities.push({
-    type: `Modul ${activeModule}: ${modules[activeModule].lessons[lessonIndex][0]} selesai`,
-    at: new Date().toISOString()
-  });
-  save();
-
-  if (sb && u.phone) {
-    try {
-      sb.from('app_users').update({
-        progress: u.progress,
-        updated_at: new Date().toISOString()
-      }).eq('phone', u.phone).then();
-    } catch (e) {}
-  }
+  await syncUserToCloud(u, `Modul ${activeModule}: ${modules[activeModule].lessons[lessonIndex][0]} selesai`);
 
   const m = modules[activeModule];
   if (lessonIndex < m.lessons.length - 1) {
@@ -2457,17 +2470,10 @@ async function submitTest() {
     durationSeconds,
     completedAt: new Date().toISOString()
   };
-  u.activities.push({ type: `${kind === 'pre' ? 'Pre-test' : 'Post-test'} selesai`, at: new Date().toISOString() });
-  save();
-
-  if (sb && u.phone) {
-    try {
-      const updateData = { updated_at: new Date().toISOString() };
-      if (kind === 'pre') updateData.pre = u.pre;
-      if (kind === 'post') updateData.post = u.post;
-      sb.from('app_users').update(updateData).eq('phone', u.phone).then();
-    } catch (e) {}
-  }
+  const extraTestField = {};
+  if (kind === 'pre') extraTestField.pre = u.pre;
+  if (kind === 'post') extraTestField.post = u.post;
+  await syncUserToCloud(u, `${kind === 'pre' ? 'Pre-test' : 'Post-test'} selesai (Nilai ${score})`, extraTestField);
 
   const result = u[kind];
   testState = null;
@@ -2497,51 +2503,378 @@ function renderResults() {
 }
 
 // --------------------------------------------------------------------------
-// ADMIN DASHBOARD
+// ADMIN DASHBOARD (CLOUD SUPABASE SYNC + DETAILED MONITORING)
 // --------------------------------------------------------------------------
+function isAdminUnlocked() {
+  return sessionStorage.getItem(ADMIN_SESSION_KEY) === '1';
+}
+
+function getAdminDataset() {
+  return adminUsers.length ? adminUsers : db.users;
+}
+
+function getUserLessonDone(u) {
+  return [1, 2, 3, 4, 5].reduce((acc, k) => acc + (u.progress?.[k]?.length || 0), 0);
+}
+
+function getUserOverallStats(u) {
+  const p = u.profile || {};
+  const lessonsDone = getUserLessonDone(u);
+  const completedStages = (p.fullName ? 1 : 0) + (u.pre ? 1 : 0) + lessonsDone + (u.post ? 1 : 0);
+  const overallPct = Math.round((completedStages / 18) * 100);
+  return { lessonsDone, completedStages, overallPct, hasBio: Boolean(p.fullName) };
+}
+
+const REFLECTION_GROUPS = [
+  { label: 'Sungai Kehidupan Pribadi', keys: ['sk_akhirat', 'sk_miliki', 'sk_lakukan', 'sk_prinsip'] },
+  { label: 'Sungai Kehidupan Bersama', keys: ['skb_akhirat', 'skb_miliki', 'skb_lakukan', 'skb_prinsip'] },
+  { label: 'Ikrar Perkawinan', keys: ['has_pledged'] },
+  { label: 'Bahan Bakar Cinta', keys: ['love_primary', 'love_action'] },
+  { label: 'Rekening Bank Hubungan', keys: ['rbh_deposit', 'rbh_withdraw', 'rbh_calm', 'rbh_trigger'] },
+  { label: 'Analisis Kasus Konflik', keys: ['kasus_fakta', 'kasus_faktor', 'kasus_solusi'] },
+  { label: 'Kebutuhan Pribadi', keys: ['keb_fisik', 'keb_nonfisik'] },
+  { label: '5 Prioritas Bersama', keys: ['prio1', 'prio2', 'prio3', 'prio4', 'prio5'] },
+  { label: 'Rencana Keuangan', keys: ['tg_goal1', 'tl_ayah1', 'tl_biaya1'] },
+  { label: 'Etika Masa Reproduksi', keys: ['et_men_suami_pos', 'et_sex_suami_pos', 'et_ham_suami_pos', 'et_asi_suami_pos'] },
+  { label: 'Rencana Keluarga', keys: ['plan_child_count', 'plan_spacing', 'plan_contra'] },
+  { label: 'Anak & Orang Tua Impian', keys: ['dream_child_sentence', 'dream_child_props', 'dream_parent_props'] },
+  { label: 'Kuis Tugas Orang Tua', keys: ['parenting_quiz_score'] },
+  { label: 'Prinsip & Pantangan', keys: ['prinsip1', 'pantang1'] },
+  { label: 'Piagam KAMI KOMPAK', keys: ['kompak_nilai', 'kompak_peran', 'kompak_beda'] }
+];
+
+function countFilledReflectionPanels(u) {
+  const ref = u.reflections || {};
+  return REFLECTION_GROUPS.filter(g => g.keys.some(k => {
+    const v = ref[k];
+    return v !== undefined && v !== null && String(v).trim() !== '' && v !== false;
+  })).length;
+}
+
+function getAdminStatus(u) {
+  const { hasBio, lessonsDone } = getUserOverallStats(u);
+  if (u.post) return { code: 'completed', label: 'Selesai Bimwin', badge: 'done' };
+  if (lessonsDone >= 15 && u.pre) return { code: 'post_pending', label: 'Siap Post-test', badge: 'progress' };
+  if (u.pre) return { code: 'learning', label: `Belajar (${lessonsDone}/15)`, badge: 'progress' };
+  if (hasBio) return { code: 'pre_pending', label: 'Belum Pre-test', badge: 'warn' };
+  return { code: 'new', label: 'Biodata Belum Lengkap', badge: 'warn' };
+}
+
+function formatDateTimeID(iso) {
+  if (!iso) return '—';
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return '—';
+  return d.toLocaleString('id-ID', {
+    day: '2-digit', month: 'short', year: 'numeric',
+    hour: '2-digit', minute: '2-digit'
+  });
+}
+
+async function loadAdminData(showToast = false) {
+  if (!isAdminUnlocked()) {
+    renderAdmin();
+    return;
+  }
+
+  adminSyncInfo.loading = true;
+  adminSyncInfo.error = null;
+  renderAdmin();
+
+  const mergedMap = new Map();
+  if (sb) {
+    try {
+      const { data, error } = await sb.from('app_users').select('*').order('updated_at', { ascending: false });
+      if (error) throw error;
+      (data || []).forEach(row => {
+        const nu = normalizeCloudUser(row);
+        mergedMap.set(nu.phone || nu.id, nu);
+      });
+      adminSyncInfo.mode = 'cloud';
+      adminSyncInfo.syncedAt = new Date().toISOString();
+    } catch (e) {
+      adminSyncInfo.mode = 'local';
+      adminSyncInfo.error = e?.message || 'Gagal membaca Supabase';
+    }
+  } else {
+    adminSyncInfo.mode = 'local';
+  }
+
+  db.users.forEach(lu => {
+    const key = lu.phone || lu.id;
+    if (!mergedMap.has(key)) {
+      mergedMap.set(key, {
+        ...lu,
+        progress: normalizeProgressObject(lu.progress),
+        reflections: lu.reflections || {},
+        activities: Array.isArray(lu.activities) ? lu.activities : [],
+        updatedAt: lu.updatedAt || lu.createdAt,
+        source: 'local'
+      });
+    }
+  });
+
+  adminUsers = [...mergedMap.values()].sort((a, b) => new Date(b.updatedAt || b.createdAt || 0) - new Date(a.updatedAt || a.createdAt || 0));
+  adminSyncInfo.loading = false;
+  renderAdmin();
+  if (showToast) {
+    notify(adminSyncInfo.error ? `Sinkronisasi gagal: ${adminSyncInfo.error}` : `✓ ${adminUsers.length} akun tersinkronisasi dari Cloud.`);
+  }
+}
+
 function renderAdmin() {
-  const users = db.users;
+  const unlocked = isAdminUnlocked();
+  $('#adminLockCard')?.classList.toggle('hidden', unlocked);
+  $('#adminContent')?.classList.toggle('hidden', !unlocked);
+  $('#adminRefreshBtn')?.classList.toggle('hidden', !unlocked);
+  $('#adminLockBtn')?.classList.toggle('hidden', !unlocked);
+
+  const statusEl = $('#adminSyncStatus');
+  if (!unlocked) {
+    if (statusEl) statusEl.textContent = 'Panel terkunci. Masukkan kode akses administrator KUA Biringkanaya.';
+    return;
+  }
+
+  if (statusEl) {
+    if (adminSyncInfo.loading) {
+      statusEl.textContent = '↻ Sedang menyinkronkan data peserta dari Supabase Cloud...';
+    } else if (adminSyncInfo.mode === 'cloud') {
+      statusEl.textContent = `● Tersinkronisasi dengan Supabase Cloud · Diperbarui ${formatDateTimeID(adminSyncInfo.syncedAt)}`;
+    } else if (adminSyncInfo.error) {
+      statusEl.textContent = `⚠ Menampilkan cache lokal (${adminSyncInfo.error})`;
+    } else {
+      statusEl.textContent = 'Mode lokal (Supabase belum terhubung).';
+    }
+  }
+
+  const users = getAdminDataset();
+  const bioCount = users.filter(u => u.profile?.fullName).length;
+  const preUsers = users.filter(u => u.pre);
+  const fullModCount = users.filter(u => getUserLessonDone(u) >= 15).length;
+  const postUsers = users.filter(u => u.post);
+  const avgPre = preUsers.length ? Math.round(preUsers.reduce((s, u) => s + Number(u.pre.score || 0), 0) / preUsers.length) : '—';
+  const avgPost = postUsers.length ? Math.round(postUsers.reduce((s, u) => s + Number(u.post.score || 0), 0) / postUsers.length) : '—';
+  const avgPct = users.length ? Math.round(users.reduce((s, u) => s + getUserOverallStats(u).overallPct, 0) / users.length) : 0;
+
   $('#adminStats').innerHTML = `
-    <div class="stat"><b>${users.length}</b><span>Total akun</span></div>
-    <div class="stat"><b>${users.filter(u => u.pre).length}</b><span>Pre-test selesai</span></div>
-    <div class="stat"><b>${users.filter(u => u.post).length}</b><span>Post-test selesai</span></div>
+    <div class="stat"><b>${users.length}</b><span>Total Akun</span><small>${bioCount} biodata lengkap</small></div>
+    <div class="stat"><b>${preUsers.length}</b><span>Pre-test Selesai</span><small>Rata-rata nilai: ${avgPre}</small></div>
+    <div class="stat"><b>${fullModCount}</b><span>5 Modul Tuntas</span><small>Dari total ${users.length} akun</small></div>
+    <div class="stat"><b>${postUsers.length}</b><span>Post-test Selesai</span><small>Rata-rata nilai: ${avgPost}</small></div>
+    <div class="stat"><b>${avgPct}%</b><span>Rata-rata Progres</span><small>Dari 18 tahap layanan</small></div>
   `;
-  const q = ($('#adminSearch')?.value || '').toLowerCase();
-  $('#adminRows').innerHTML = users.filter(u => (u.name + ' ' + u.phone).toLowerCase().includes(q)).map(u => {
-    const totalDone = [1, 2, 3, 4, 5].reduce((acc, k) => acc + (u.progress?.[k]?.length || 0), 0);
+
+  const q = ($('#adminSearch')?.value || '').trim().toLowerCase();
+  const filterVal = $('#adminFilter')?.value || 'all';
+
+  const filtered = users.filter(u => {
+    const p = u.profile || {};
+    const hay = `${u.name || ''} ${u.phone || ''} ${p.partnerName || ''} ${p.kua || ''}`.toLowerCase();
+    if (q && !hay.includes(q)) return false;
+    if (filterVal !== 'all' && getAdminStatus(u).code !== filterVal) return false;
+    return true;
+  });
+
+  if ($('#adminCountLabel')) {
+    $('#adminCountLabel').textContent = `Menampilkan ${filtered.length} dari ${users.length} akun terdaftar`;
+  }
+
+  $('#adminRows').innerHTML = filtered.map(u => {
+    const p = u.profile || {};
+    const { lessonsDone, overallPct, hasBio } = getUserOverallStats(u);
+    const status = getAdminStatus(u);
+    const panelCount = countFilledReflectionPanels(u);
+    const modChips = [1, 2, 3, 4, 5].map(m => {
+      const done = u.progress?.[m]?.length || 0;
+      return `<span class="mod-chip ${done === 3 ? 'ok' : ''}">M${m}:${done}/3</span>`;
+    }).join('');
+    const lastAct = Array.isArray(u.activities) && u.activities.length ? u.activities[u.activities.length - 1] : null;
+    const preTxt = u.pre ? `<b>${u.pre.score}</b><div class="admin-cell-sub">${u.pre.correct}/${u.pre.correct + u.pre.wrong} benar</div>` : '<span class="admin-badge">Belum</span>';
+    const postDelta = (u.pre && u.post) ? (u.post.score - u.pre.score) : null;
+    const postTxt = u.post
+      ? `<b>${u.post.score}</b>${postDelta !== null ? ` <span class="admin-badge done">${postDelta >= 0 ? '+' : ''}${postDelta}</span>` : ''}`
+      : '<span class="admin-badge">Belum</span>';
+
     return `
       <tr>
-        <td>${escapeHtml(u.name)}</td>
-        <td>${escapeHtml(u.phone)}</td>
-        <td>${u.pre ? u.pre.score : '—'}</td>
-        <td>${totalDone}/15</td>
-        <td>${u.post ? u.post.score : '—'}</td>
+        <td>
+          <div class="admin-cell-main">${escapeHtml(u.name || 'Peserta')}</div>
+          <div class="admin-cell-sub">${escapeHtml(u.phone || '—')} · ${escapeHtml(u.gender || '—')}</div>
+          ${p.partnerName ? `<div class="admin-cell-sub">Pasangan: ${escapeHtml(p.partnerName)}</div>` : ''}
+        </td>
+        <td>
+          <span class="admin-badge ${hasBio ? 'done' : 'warn'}">${hasBio ? 'Lengkap ✓' : 'Belum'}</span>
+          <div class="admin-cell-sub">${escapeHtml(p.kua || '—')}</div>
+          ${p.weddingDate ? `<div class="admin-cell-sub">Nikah: ${escapeHtml(p.weddingDate)}</div>` : ''}
+        </td>
+        <td>${preTxt}</td>
+        <td>
+          <div class="mini-progress"><i style="width:${Math.round((lessonsDone / 15) * 100)}%"></i></div>
+          <div class="admin-cell-sub"><b>${lessonsDone}/15 subbab</b> · Total ${overallPct}%</div>
+          <div class="mod-chips">${modChips}</div>
+        </td>
+        <td>
+          <span class="admin-badge ${panelCount > 0 ? 'progress' : ''}">${panelCount}/${REFLECTION_GROUPS.length} panel</span>
+          <div class="admin-cell-sub">
+            ${u.reflections?.has_pledged ? 'Ikrar ✓ ' : ''}${u.reflections?.kompak_nilai ? 'Kompak ✓' : ''}
+          </div>
+        </td>
+        <td>
+          ${postTxt}
+          <div class="admin-cell-sub"><span class="admin-badge ${status.badge}">${status.label}</span></div>
+        </td>
+        <td>
+          <div class="admin-cell-sub"><b>${formatDateTimeID(u.updatedAt || u.createdAt)}</b></div>
+          <div class="admin-cell-sub">${escapeHtml(lastAct?.type || 'Belum ada aktivitas')}</div>
+        </td>
+        <td>
+          <button class="btn btn-outline btn-small" data-admin-detail="${escapeHtml(u.id)}">Detail</button>
+        </td>
       </tr>
     `;
-  }).join('') || '<tr><td colspan="5">Belum ada peserta.</td></tr>';
+  }).join('') || '<tr><td colspan="8">Belum ada peserta yang cocok dengan filter.</td></tr>';
+}
+
+function openAdminDetail(userId) {
+  const u = getAdminDataset().find(x => x.id === userId);
+  if (!u) return;
+  const p = u.profile || {};
+  const ref = u.reflections || {};
+  const { lessonsDone, overallPct } = getUserOverallStats(u);
+
+  $('#adminDetailTitle').textContent = u.name || 'Detail Peserta';
+  $('#adminDetailSub').textContent = `${u.phone || '—'} · Progres Keseluruhan ${overallPct}% (${lessonsDone}/15 subbab) · Terakhir aktif ${formatDateTimeID(u.updatedAt || u.createdAt)}`;
+
+  const reflectionItems = [
+    ['Sungai Kehidupan (Usia / Target)', ref.sk_age_now || ref.sk_age_max ? `${ref.sk_age_now || '—'} th → ${ref.sk_age_max || '—'} th` : ''],
+    ['Cita-cita Akhirat Pribadi', ref.sk_akhirat],
+    ['Prinsip Hidup Pribadi', ref.sk_prinsip],
+    ['Cita-cita Akhirat Bersama', ref.skb_akhirat],
+    ['Prinsip Bersama', ref.skb_prinsip],
+    ['Status Ikrar Perkawinan', ref.has_pledged ? `Sudah diikrarkan (${formatDateTimeID(ref.pledge_at)})` : 'Belum diikrarkan'],
+    ['Love Language Utama & Sekunder', ref.love_primary ? `${ref.love_primary} & ${ref.love_secondary || '—'}` : ''],
+    ['Aksi Nyata Cinta', ref.love_action],
+    ['Rekening Bank Hubungan (Deposit)', ref.rbh_deposit],
+    ['Solusi Kasus Konflik', ref.kasus_solusi],
+    ['5 Prioritas Bersama', [ref.prio1, ref.prio2, ref.prio3, ref.prio4, ref.prio5].filter(Boolean).join(', ')],
+    ['Tujuan Keuangan 1', ref.tg_goal1 ? `${ref.tg_goal1} (${ref.tg_year1 || '—'} · ${ref.tg_cost1 || '—'})` : ''],
+    ['Rencana Anak & KB', ref.plan_child_count ? `${ref.plan_child_count} anak · Jarak: ${ref.plan_spacing || '—'} · Metode: ${ref.plan_contra || '—'}` : ''],
+    ['Kalimat Anak Impian', ref.dream_child_sentence],
+    ['Skor Kuis 4 Tugas Orang Tua', ref.parenting_quiz_score !== undefined ? `${ref.parenting_quiz_score}%` : ''],
+    ['Prinsip Pengasuhan', [ref.prinsip1, ref.prinsip2, ref.prinsip3].filter(Boolean).join(' · ')],
+    ['Piagam KAMI KOMPAK (Nilai)', ref.kompak_nilai]
+  ];
+
+  const moduleChecklistHtml = [1, 2, 3, 4, 5].map(mId => {
+    const mod = modules[mId];
+    const doneArr = u.progress?.[mId] || [];
+    return `
+      <div class="admin-mod-box">
+        <b>Modul ${mId}: ${escapeHtml(mod.title)} (${doneArr.length}/${mod.lessons.length})</b>
+        <ul>
+          ${mod.lessons.map((l, idx) => `<li class="${doneArr.includes(idx) ? 'done' : ''}">${doneArr.includes(idx) ? '✓' : '○'} ${escapeHtml(l[0])}</li>`).join('')}
+        </ul>
+      </div>
+    `;
+  }).join('');
+
+  const acts = Array.isArray(u.activities) && u.activities.length ? [...u.activities].reverse().slice(0, 20) : [];
+
+  $('#adminDetailBody').innerHTML = `
+    <div class="admin-detail-section">
+      <h4>1. Identitas Peserta &amp; Pasangan</h4>
+      <div class="admin-detail-grid">
+        <div class="admin-detail-kv"><b>Nama Lengkap</b><span>${escapeHtml(p.fullName || u.name || '—')}</span></div>
+        <div class="admin-detail-kv"><b>Nomor HP / WhatsApp</b><span>${escapeHtml(u.phone || '—')}</span></div>
+        <div class="admin-detail-kv"><b>Email</b><span>${escapeHtml(u.email || '—')}</span></div>
+        <div class="admin-detail-kv"><b>Jenis Kelamin</b><span>${escapeHtml(p.gender || u.gender || '—')}</span></div>
+        <div class="admin-detail-kv"><b>Tempat, Tanggal Lahir</b><span>${escapeHtml((p.birthPlace || '—') + (p.birthDate ? `, ${p.birthDate}` : ''))}</span></div>
+        <div class="admin-detail-kv"><b>Pendidikan / Pekerjaan</b><span>${escapeHtml(`${p.education || '—'} · ${p.job || '—'}`)}</span></div>
+        <div class="admin-detail-kv"><b>Nama Calon Pasangan</b><span>${escapeHtml(p.partnerName || '—')}</span></div>
+        <div class="admin-detail-kv"><b>HP Pasangan</b><span>${escapeHtml(p.partnerPhone || '—')}</span></div>
+        <div class="admin-detail-kv"><b>KUA / Rencana Nikah</b><span>${escapeHtml(`${p.kua || '—'} · ${p.weddingDate || '—'}`)}</span></div>
+        <div class="admin-detail-kv"><b>Status Kehadiran</b><span>${escapeHtml(p.attendance || '—')}</span></div>
+        <div class="admin-detail-kv"><b>Alamat</b><span>${escapeHtml(p.address || '—')}</span></div>
+        <div class="admin-detail-kv"><b>Terdaftar Sejak</b><span>${formatDateTimeID(u.createdAt)}</span></div>
+      </div>
+    </div>
+
+    <div class="admin-detail-section">
+      <h4>2. Hasil Evaluasi Pre-test &amp; Post-test</h4>
+      <div class="admin-detail-grid">
+        <div class="admin-detail-kv"><b>Nilai Pre-test</b><span>${u.pre ? `${u.pre.score} (${u.pre.correct} benar, ${u.pre.wrong} salah · ${formatDateTimeID(u.pre.completedAt)})` : 'Belum dikerjakan'}</span></div>
+        <div class="admin-detail-kv"><b>Nilai Post-test</b><span>${u.post ? `${u.post.score} (${u.post.correct} benar, ${u.post.wrong} salah · ${formatDateTimeID(u.post.completedAt)})` : 'Belum dikerjakan'}</span></div>
+      </div>
+    </div>
+
+    <div class="admin-detail-section">
+      <h4>3. Rincian Subbab Modul 1–5 (${lessonsDone}/15 Selesai)</h4>
+      <div class="admin-lesson-grid">${moduleChecklistHtml}</div>
+    </div>
+
+    <div class="admin-detail-section">
+      <h4>4. Isian Panel Layanan &amp; Refleksi (${countFilledReflectionPanels(u)}/${REFLECTION_GROUPS.length} Panel Terisi)</h4>
+      <div class="admin-detail-grid">
+        ${reflectionItems.map(([k, v]) => `
+          <div class="admin-detail-kv"><b>${escapeHtml(k)}</b><span>${escapeHtml(v ? String(v) : 'Belum diisi')}</span></div>
+        `).join('')}
+      </div>
+    </div>
+
+    <div class="admin-detail-section">
+      <h4>5. Riwayat Aktivitas Akun Terbaru</h4>
+      <ul class="admin-activity-list">
+        ${acts.length ? acts.map(a => `<li><span>${escapeHtml(a.type)}</span><span class="muted">${formatDateTimeID(a.at)}</span></li>`).join('') : '<li class="muted">Belum ada catatan aktivitas.</li>'}
+      </ul>
+    </div>
+  `;
+
+  $('#adminDetailModal')?.classList.remove('hidden');
+}
+
+function closeAdminDetail() {
+  $('#adminDetailModal')?.classList.add('hidden');
 }
 
 function exportData(type) {
-  const rows = db.users.map(u => ({
-    id: u.id,
-    nama: u.name,
-    nomor_hp: u.phone,
-    email: u.email || '',
-    jenis_kelamin: u.gender,
-    pretest: u.pre?.score ?? '',
-    total_modul: `${[1, 2, 3, 4, 5].reduce((acc, k) => acc + (u.progress?.[k]?.length || 0), 0)}/15`,
-    posttest: u.post?.score ?? '',
-    tanggal_daftar: u.createdAt
-  }));
+  const dataset = getAdminDataset();
+  const rows = dataset.map(u => {
+    const p = u.profile || {};
+    const stats = getUserOverallStats(u);
+    return {
+      id: u.id,
+      nama: p.fullName || u.name,
+      nomor_hp: u.phone,
+      email: u.email || '',
+      jenis_kelamin: p.gender || u.gender,
+      pasangan: p.partnerName || '',
+      hp_pasangan: p.partnerPhone || '',
+      kua: p.kua || '',
+      rencana_nikah: p.weddingDate || '',
+      status_bimwin: getAdminStatus(u).label,
+      pretest: u.pre?.score ?? '',
+      modul_1: `${u.progress?.[1]?.length || 0}/3`,
+      modul_2: `${u.progress?.[2]?.length || 0}/3`,
+      modul_3: `${u.progress?.[3]?.length || 0}/3`,
+      modul_4: `${u.progress?.[4]?.length || 0}/3`,
+      modul_5: `${u.progress?.[5]?.length || 0}/3`,
+      total_modul: `${stats.lessonsDone}/15`,
+      panel_refleksi: `${countFilledReflectionPanels(u)}/${REFLECTION_GROUPS.length}`,
+      ikrar: u.reflections?.has_pledged ? 'Sudah' : 'Belum',
+      posttest: u.post?.score ?? '',
+      progres_keseluruhan: `${stats.overallPct}%`,
+      tanggal_daftar: u.createdAt || '',
+      update_terakhir: u.updatedAt || ''
+    };
+  });
   let data, filename, mime;
   if (type === 'csv') {
     const keys = Object.keys(rows[0] || { id: '', nama: '' });
     data = [keys.join(','), ...rows.map(r => keys.map(k => `"${String(r[k] ?? '').replace(/"/g, '""')}"`).join(','))].join('\n');
-    filename = 'rekap-peserta-ebimwin.csv';
-    mime = 'text/csv';
+    filename = 'rekap-peserta-ebimwin-biringkanaya.csv';
+    mime = 'text/csv;charset=utf-8';
   } else {
-    data = JSON.stringify(db, null, 2);
-    filename = 'backup-ebimwin.json';
+    data = JSON.stringify({ exportedAt: new Date().toISOString(), source: adminSyncInfo.mode, users: dataset }, null, 2);
+    filename = 'backup-ebimwin-biringkanaya.json';
     mime = 'application/json';
   }
   const blob = new Blob([data], { type: mime });
@@ -2557,6 +2890,12 @@ function exportData(type) {
 // GLOBAL EVENT LISTENERS
 // --------------------------------------------------------------------------
 document.addEventListener('click', e => {
+  const detailBtn = e.target.closest('[data-admin-detail]');
+  if (detailBtn) {
+    openAdminDetail(detailBtn.dataset.adminDetail);
+    return;
+  }
+
   const routeBtn = e.target.closest('[data-route]');
   if (routeBtn) {
     e.preventDefault();
@@ -2585,7 +2924,18 @@ document.addEventListener('click', e => {
     }
     if (a === 'export-csv') exportData('csv');
     if (a === 'export-json') exportData('json');
-    if (a === 'admin-demo') showPage('admin');
+    if (a === 'admin-demo') {
+      showPage('admin');
+      if (isAdminUnlocked()) loadAdminData();
+    }
+    if (a === 'admin-refresh') loadAdminData(true);
+    if (a === 'admin-lock') {
+      sessionStorage.removeItem(ADMIN_SESSION_KEY);
+      closeAdminDetail();
+      renderAdmin();
+      notify('Panel admin dikunci.');
+    }
+    if (a === 'admin-close-detail') closeAdminDetail();
     return;
   }
 
@@ -2642,6 +2992,18 @@ $('#profileForm')?.addEventListener('submit', async e => {
   await saveProfile(e.target);
 });
 
+$('#adminUnlockForm')?.addEventListener('submit', e => {
+  e.preventDefault();
+  const code = String(new FormData(e.target).get('passcode') || '').trim();
+  if (code !== ADMIN_PASSCODE) {
+    notify('Kode akses admin salah.');
+    return;
+  }
+  sessionStorage.setItem(ADMIN_SESSION_KEY, '1');
+  e.target.reset();
+  loadAdminData(true);
+});
+
 $('#testPrev')?.addEventListener('click', () => { captureAnswer(); testState.index--; renderTest(); });
 $('#testNext')?.addEventListener('click', () => { captureAnswer(); testState.index++; renderTest(); });
 $('#testSubmit')?.addEventListener('click', submitTest);
@@ -2657,6 +3019,7 @@ $('#prevLesson')?.addEventListener('click', () => {
   }
 });
 $('#adminSearch')?.addEventListener('input', renderAdmin);
+$('#adminFilter')?.addEventListener('change', renderAdmin);
 
 function applyTheme(t) {
   document.documentElement.setAttribute('data-theme', t);
@@ -2707,6 +3070,20 @@ if (sb) {
 if (db.active && db.users.some(u => u.id === db.active)) {
   currentUser = db.active;
   showPage('dashboard');
+  if (sb && user()?.phone) {
+    sb.from('app_users').select('*').eq('phone', user().phone).maybeSingle().then(({ data }) => {
+      if (data) {
+        const refreshed = normalizeCloudUser(data);
+        const idx = db.users.findIndex(x => x.id === refreshed.id || x.phone === refreshed.phone);
+        if (idx >= 0) db.users[idx] = refreshed;
+        else db.users.push(refreshed);
+        currentUser = refreshed.id;
+        db.active = refreshed.id;
+        save();
+        if (route === 'dashboard') renderDashboard();
+      }
+    }).catch(() => {});
+  }
 } else {
   showPage('home');
 }

@@ -289,28 +289,83 @@
     <section class="page content-page hidden" id="page-admin">
       <div class="dash-head">
         <div>
-          <span class="eyebrow">PENGELOLAAN KUA</span>
+          <span class="eyebrow">PENGELOLAAN KUA BIRINGKANAYA</span>
           <h1>Dashboard administrator</h1>
-          <p class="muted">Mode demo hanya menampilkan data pada perangkat ini.</p>
+          <p class="muted" id="adminSyncStatus">Memuat data progres peserta dari Cloud Database...</p>
         </div>
-        <button class="btn btn-outline btn-small" data-action="logout">Keluar</button>
+        <div class="admin-head-actions">
+          <button class="btn btn-outline btn-small hidden" id="adminRefreshBtn" data-action="admin-refresh">↻ Sinkronkan Data</button>
+          <button class="btn btn-outline btn-small hidden" id="adminLockBtn" data-action="admin-lock">Kunci Panel</button>
+          <button class="btn btn-outline btn-small" data-route="home">Beranda</button>
+        </div>
       </div>
-      <div class="admin-stats" id="adminStats"></div>
-      <div class="form-card">
-        <div class="table-head">
-          <h3>Daftar peserta lokal</h3>
-          <input id="adminSearch" placeholder="Cari nama / nomor HP">
+
+      <div id="adminLockCard" class="form-card admin-lock-card">
+        <h3>Akses Khusus Admin KUA</h3>
+        <p class="muted">Masukkan kode akses administrator untuk melihat data lengkap peserta dan progres layanan E-BIMWIN.</p>
+        <form id="adminUnlockForm" class="admin-unlock-form">
+          <input type="password" name="passcode" placeholder="Masukkan kode akses admin" required>
+          <button type="submit" class="btn btn-primary">Buka Dashboard</button>
+        </form>
+      </div>
+
+      <div id="adminContent" class="hidden">
+        <div class="admin-stats" id="adminStats"></div>
+        <div class="form-card">
+          <div class="table-head">
+            <div>
+              <h3>Monitoring Progres Peserta</h3>
+              <p class="tiny muted" id="adminCountLabel">Menampilkan 0 peserta</p>
+            </div>
+            <div class="admin-controls">
+              <select id="adminFilter" aria-label="Filter status peserta">
+                <option value="all">Semua Status</option>
+                <option value="new">Belum Lengkap Biodata</option>
+                <option value="pre_pending">Belum Pre-test</option>
+                <option value="learning">Sedang Belajar Modul</option>
+                <option value="post_pending">Modul Tuntas · Belum Post-test</option>
+                <option value="completed">Selesai Semua (Post-test ✓)</option>
+              </select>
+              <input id="adminSearch" placeholder="Cari nama, HP, pasangan, KUA...">
+            </div>
+          </div>
+          <div class="table-scroll">
+            <table class="admin-table">
+              <thead>
+                <tr>
+                  <th>Peserta &amp; Pasangan</th>
+                  <th>Biodata</th>
+                  <th>Pre-test</th>
+                  <th>Progres Modul</th>
+                  <th>Panel Refleksi</th>
+                  <th>Post-test</th>
+                  <th>Aktivitas Terakhir</th>
+                  <th>Aksi</th>
+                </tr>
+              </thead>
+              <tbody id="adminRows"></tbody>
+            </table>
+          </div>
+          <p class="tiny muted" id="adminExportHint">Ekspor mencakup seluruh data peserta yang tersinkronisasi dari Cloud Database &amp; cache lokal.</p>
+          <div class="form-actions">
+            <button class="btn btn-outline btn-small" data-action="export-csv">Ekspor CSV Lengkap</button>
+            <button class="btn btn-outline btn-small" data-action="export-json">Ekspor JSON</button>
+          </div>
         </div>
-        <div class="table-scroll">
-          <table>
-            <thead><tr><th>Nama</th><th>Nomor HP</th><th>Pre-test</th><th>Modul</th><th>Post-test</th></tr></thead>
-            <tbody id="adminRows"></tbody>
-          </table>
-        </div>
-        <p class="tiny muted">Ekspor ini hanya berisi data demo yang ada di browser ini.</p>
-        <div class="form-actions">
-          <button class="btn btn-outline btn-small" data-action="export-csv">Ekspor CSV</button>
-          <button class="btn btn-outline btn-small" data-action="export-json">Ekspor JSON</button>
+      </div>
+
+      <div id="adminDetailModal" class="admin-modal hidden" role="dialog" aria-modal="true" aria-labelledby="adminDetailTitle">
+        <div class="admin-modal-backdrop" data-action="admin-close-detail"></div>
+        <div class="admin-modal-dialog">
+          <div class="admin-modal-head">
+            <div>
+              <span class="eyebrow">DETAIL PROGRES PESERTA</span>
+              <h2 id="adminDetailTitle">Detail Peserta</h2>
+              <p class="muted tiny" id="adminDetailSub"></p>
+            </div>
+            <button class="btn btn-outline btn-small" data-action="admin-close-detail">✕ Tutup</button>
+          </div>
+          <div id="adminDetailBody" class="admin-detail-body"></div>
         </div>
       </div>
     </section>
@@ -356,7 +411,7 @@
     </div>
     <p>Kementerian Agama Kota Makassar</p>
     <small>© <span id="year"></span> Layanan Bimbingan Perkawinan Digital · Prototipe pengembangan</small>
-    <p><button class="text-button" data-action="admin-demo" style="color:var(--aurora-cyan);margin-top:8px">Pratinjau dashboard admin (demo)</button></p>
+    <p><button class="text-button" data-action="admin-demo" style="color:var(--aurora-cyan);margin-top:8px">Panel Admin KUA</button></p>
   </footer>
 
   <!-- Supabase JS Client -->
